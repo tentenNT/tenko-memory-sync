@@ -2,6 +2,10 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -140,6 +144,29 @@ class SchedulerTest(unittest.TestCase):
             payload = json.loads(result.stdout)
             self.assertEqual(payload["decision"], "silent")
             self.assertEqual(payload["reason"], "memory-sync-failure-notification-suppressed")
+
+    def test_error_after_lock_does_not_deadlock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = base / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            calls = {"count": 0}
+            def flaky_read(_path):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    return None
+                raise scheduler.SchedulerError("broken after lock")
+            output = StringIO()
+            result = {}
+            def run_main():
+                with patch.object(scheduler, "read_last_success", side_effect=flaky_read), redirect_stdout(output):
+                    result["code"] = scheduler.main(["--config", str(config), "--state-dir", str(base / "hook-state"), "--now", "2027-01-01T01:00:00Z"])
+            thread = threading.Thread(target=run_main, daemon=True)
+            thread.start()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive(), "scheduler deadlocked after acquiring lock")
+            self.assertEqual(result["code"], 0)
+            self.assertEqual(json.loads(output.getvalue())["decision"], "wake")
 
     def test_cli_dry_run_does_not_record_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:

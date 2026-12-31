@@ -183,14 +183,10 @@ def main(argv: list[str] | None = None) -> int:
     attempt_file = args.state_dir / "last_attempt_epoch"
     wake_file = args.state_dir / "last_wake_date"
     try:
-        try:
-            last_success = read_last_success(args.config)
-            decision = decide(now, last_success, read_epoch(attempt_file))
-        except SchedulerError as exc:
-            print(json.dumps(error_decision(now, args.state_dir, wake_file, exc), ensure_ascii=False))
-            return 0
+        last_success = read_last_success(args.config)
+        decision = decide(now, last_success, read_epoch(attempt_file))
     except SchedulerError as exc:
-        print(json.dumps(error_decision_locked(now, wake_file, exc), ensure_ascii=False))
+        print(json.dumps(error_decision(now, args.state_dir, wake_file, exc), ensure_ascii=False))
         return 0
     if decision.action != "run" or args.dry_run:
         print(json.dumps({"decision": decision.action, "reason": decision.reason}, ensure_ascii=False))
@@ -209,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             last_success = read_last_success(args.config)
             decision = decide(now, last_success, read_epoch(attempt_file))
         except SchedulerError as exc:
-            print(json.dumps(error_decision(now, wake_file, exc), ensure_ascii=False))
+            print(json.dumps(error_decision_locked(now, wake_file, exc), ensure_ascii=False))
             return 0
         if decision.action != "run":
             print(json.dumps({"decision": decision.action, "reason": decision.reason}, ensure_ascii=False))

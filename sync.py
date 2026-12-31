@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
@@ -207,22 +207,36 @@ def avatar_paths(config: Config) -> tuple[list[str], Path | None]:
     return sorted(set(paths)), manifest_path
 
 
-def load_state(path: Path) -> list[str]:
+def load_state(path: Path) -> dict[str, object]:
     if not path.exists():
-        return []
+        return {"managed_paths": []}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise SyncError(f"同期状態ファイルのJSONが不正です: {exc}") from exc
-    return [validate_relative(str(item)) for item in data.get("managed_paths") or []]
+    if not isinstance(data, dict):
+        raise SyncError("同期状態ファイルの形式が不正です")
+    data["managed_paths"] = [validate_relative(str(item)) for item in data.get("managed_paths") or []]
+    return data
 
 
-def save_state(path: Path, managed_paths: list[str]) -> None:
+def save_state(
+    path: Path,
+    managed_paths: list[str],
+    *,
+    last_successful_push_at: str | None = None,
+    last_successful_head: str | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, object] = {"managed_paths": managed_paths}
+    if last_successful_push_at is not None:
+        data["last_successful_push_at"] = last_successful_push_at
+    if last_successful_head is not None:
+        data["last_successful_head"] = last_successful_head
     fd, tmp_name = tempfile.mkstemp(prefix=".state-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump({"managed_paths": managed_paths}, out, ensure_ascii=False, indent=2)
+            json.dump(data, out, ensure_ascii=False, indent=2)
             out.write("\n")
         os.replace(tmp_name, path)
     except BaseException:
@@ -231,6 +245,77 @@ def save_state(path: Path, managed_paths: list[str]) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+def validate_target_path(config: Config, relative: str) -> None:
+    relative = validate_relative(relative)
+    if config.worktree.is_symlink():
+        raise SyncError("作業ツリー自体がシンボリックリンクです")
+    current = config.worktree
+    for part in PurePosixPath(relative).parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise SyncError(f"同期先の親ディレクトリがシンボリックリンクです: {relative}")
+        if current.exists() and not current.is_dir():
+            raise SyncError(f"同期先の親がディレクトリではありません: {relative}")
+    target = config.worktree / relative
+    if target.is_symlink():
+        raise SyncError(f"同期先ファイルがシンボリックリンクです: {relative}")
+
+
+def _open_target_parent(config: Config, relative: str, *, create: bool) -> tuple[int, str]:
+    validate_target_path(config, relative)
+    parts = PurePosixPath(relative).parts
+    fd = os.open(config.worktree, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts[:-1]:
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd, parts[-1]
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def atomic_copy_to_worktree(config: Config, source: Path, relative: str) -> None:
+    parent_fd, filename = _open_target_parent(config, relative, create=True)
+    tmp_name = f".sync-{os.getpid()}-{filename}"
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent_fd)
+        try:
+            with os.fdopen(fd, "wb") as out, source.open("rb") as inp:
+                shutil.copyfileobj(inp, out)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            raise
+        shutil.copystat(source, f"/proc/self/fd/{parent_fd}/{tmp_name}", follow_symlinks=False)
+        os.rename(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def remove_from_worktree(config: Config, relative: str) -> None:
+    validate_target_path(config, relative)
+    try:
+        parent_fd, filename = _open_target_parent(config, relative, create=False)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            os.unlink(filename, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(parent_fd)
 
 
 def run_git(config: Config, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -291,7 +376,8 @@ def sync(config: Config, *, dry_run: bool = False) -> dict[str, object]:
     if avatar_manifest_path is not None:
         managed.append(manifest_target)
     managed_paths = sorted(set(managed))
-    previous_paths = load_state(config.state_path)
+    state = load_state(config.state_path)
+    previous_paths = list(state.get("managed_paths") or [])
     removed_paths = sorted(set(previous_paths) - set(managed_paths))
 
     if dry_run:
@@ -302,18 +388,18 @@ def sync(config: Config, *, dry_run: bool = False) -> dict[str, object]:
         }
 
     ensure_worktree(config)
+    for relative in managed_paths + removed_paths:
+        validate_target_path(config, relative)
 
     for relative in include_paths + avatar_file_paths:
         source = validate_source_file(config, relative)
-        atomic_copy(source, config.worktree / relative)
+        atomic_copy_to_worktree(config, source, relative)
 
     if avatar_manifest_path is not None:
-        atomic_copy(avatar_manifest_path, config.worktree / manifest_target)
+        atomic_copy_to_worktree(config, avatar_manifest_path, manifest_target)
 
     for relative in removed_paths:
-        target = config.worktree / relative
-        if target.is_file() or target.is_symlink():
-            target.unlink()
+        remove_from_worktree(config, relative)
 
     tracked = set(run_git(config, ["ls-files"]).stdout.splitlines())
     add_paths = [
@@ -333,7 +419,12 @@ def sync(config: Config, *, dry_run: bool = False) -> dict[str, object]:
     elif staged.returncode != 0:
         raise SyncError(f"git diffに失敗しました: {staged.stderr.strip()}")
 
-    save_state(config.state_path, managed_paths)
+    save_state(
+        config.state_path,
+        managed_paths,
+        last_successful_push_at=state.get("last_successful_push_at"),
+        last_successful_head=state.get("last_successful_head"),
+    )
 
     # 新しいコミットが無くてもpushを試み、前回失敗分を再送する。
     push = run_git(
@@ -346,7 +437,15 @@ def sync(config: Config, *, dry_run: bool = False) -> dict[str, object]:
         raise SyncError(f"pushに失敗しました。ローカルコミットは保持されています: {detail}")
 
     head = run_git(config, ["rev-parse", "HEAD"]).stdout.strip()
+    last_successful_push_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    save_state(
+        config.state_path,
+        managed_paths,
+        last_successful_push_at=last_successful_push_at,
+        last_successful_head=head,
+    )
     return {
+        "last_successful_push_at": last_successful_push_at,
         "dry_run": False,
         "committed": committed,
         "head": head,

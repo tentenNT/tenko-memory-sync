@@ -128,6 +128,31 @@ class SyncTest(unittest.TestCase):
         with self.assertRaises(memory_sync.SyncError):
             memory_sync.sync(self.config(avatar_manifest_source="avatar-manifest.json"))
 
+    def test_target_parent_symlink_is_rejected(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        self.worktree.mkdir()
+        (self.worktree / "memory").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(memory_sync.SyncError):
+            memory_sync.sync(self.config())
+        self.assertFalse((outside / "2027-01-01.md").exists())
+
+    def test_last_successful_push_at_only_updates_after_push(self):
+        config = self.config()
+        memory_sync.sync(config)
+        state = json.loads(config.state_path.read_text(encoding="utf-8"))
+        first_success = state["last_successful_push_at"]
+        self.assertTrue(first_success.endswith("Z"))
+        self.assertEqual(state["last_successful_head"], subprocess.run(["git", "-C", str(self.worktree), "rev-parse", "HEAD"], check=True, text=True, stdout=subprocess.PIPE).stdout.strip())
+
+        (self.source / "MEMORY.md").write_text("更新\\n", encoding="utf-8")
+        bad = self.config(remote_url=str(self.base / "missing.git"))
+        with self.assertRaises(memory_sync.SyncError):
+            memory_sync.sync(bad)
+        state = json.loads(config.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["last_successful_push_at"], first_success)
+        self.assertIn("MEMORY.md", state["managed_paths"])
+
 
 if __name__ == "__main__":
     unittest.main()

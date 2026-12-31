@@ -32,3 +32,5 @@ python3 -m unittest discover -s tests -v
 ```
 
 詳しい仕様は `SPEC.md` を見てください。
+
+実行環境はLinuxを前提とします。

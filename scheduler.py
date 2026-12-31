@@ -138,7 +138,7 @@ def read_epoch(path: Path) -> datetime | None:
         raise SchedulerError(f"再試行記録ファイルが破損しています: {exc}") from exc
 
 
-def error_decision(now: datetime, wake_file: Path, error: Exception) -> dict[str, str]:
+def error_decision_locked(now: datetime, wake_file: Path, error: Exception) -> dict[str, str]:
     today = now.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
     try:
         last_wake_date = wake_file.read_text(encoding="utf-8").strip() or None
@@ -153,6 +153,17 @@ def error_decision(now: datetime, wake_file: Path, error: Exception) -> dict[str
     except OSError:
         return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
     return {"decision": "wake", "reason": "scheduler-error", "error": str(error)}
+
+
+def error_decision(now: datetime, state_dir: Path, wake_file: Path, error: Exception) -> dict[str, str]:
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = state_dir / "scheduler.lock"
+        with lock_path.open("a+", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            return error_decision_locked(now, wake_file, error)
+    except OSError:
+        return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,10 +187,10 @@ def main(argv: list[str] | None = None) -> int:
             last_success = read_last_success(args.config)
             decision = decide(now, last_success, read_epoch(attempt_file))
         except SchedulerError as exc:
-            print(json.dumps(error_decision(now, wake_file, exc), ensure_ascii=False))
+            print(json.dumps(error_decision(now, args.state_dir, wake_file, exc), ensure_ascii=False))
             return 0
     except SchedulerError as exc:
-        print(json.dumps(error_decision(now, wake_file, exc), ensure_ascii=False))
+        print(json.dumps(error_decision_locked(now, wake_file, exc), ensure_ascii=False))
         return 0
     if decision.action != "run" or args.dry_run:
         print(json.dumps({"decision": decision.action, "reason": decision.reason}, ensure_ascii=False))
@@ -223,10 +234,20 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             last_wake_date = None
         decision = failure_decision(now, last_success, last_wake_date)
+        payload = {"decision": decision.action, "reason": decision.reason, "last_successful_push_at": last_success.isoformat().replace("+00:00", "Z") if last_success else None}
         if decision.action == "wake":
             today = now.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
-            atomic_write_text(wake_file, today + "\n")
-        print(json.dumps({"decision": decision.action, "reason": decision.reason, "last_successful_push_at": last_success.isoformat().replace("+00:00", "Z") if last_success else None}, ensure_ascii=False))
+            try:
+                atomic_write_text(wake_file, today + "\n")
+            except OSError as exc:
+                payload = {"decision": "silent", "reason": "memory-sync-failure-notification-suppressed", "error": f"通知記録を保存できません: {exc}", "last_successful_push_at": payload["last_successful_push_at"]}
+                if args.log_file is not None:
+                    try:
+                        with args.log_file.open("a", encoding="utf-8") as log:
+                            log.write(payload["error"] + "\n")
+                    except OSError:
+                        pass
+        print(json.dumps(payload, ensure_ascii=False))
         return 0
 
 

@@ -98,6 +98,49 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(json.loads(first.stdout)["decision"], "wake")
             self.assertEqual(json.loads(second.stdout)["decision"], "silent")
 
+    def test_scheduler_error_concurrent_only_one_wake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = base / "config.json"
+            config.write_text("[]", encoding="utf-8")
+            command = [sys.executable, str(Path(__file__).resolve().parents[1] / "scheduler.py"), "--config", str(config), "--state-dir", str(base / "hook-state"), "--now", "2027-01-01T01:00:00Z"]
+            processes = [subprocess.Popen(command, text=True, stdout=subprocess.PIPE) for _ in range(8)]
+            decisions = [json.loads(process.communicate()[0])["decision"] for process in processes]
+            self.assertEqual(decisions.count("wake"), 1)
+            self.assertEqual(decisions.count("silent"), 7)
+
+    def test_cli_retry_after_midnight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state = base / "state.json"
+            state.write_text(json.dumps({"last_successful_push_at": "2027-01-01T03:00:00Z"}), encoding="utf-8")
+            config = base / "config.json"
+            config.write_text(json.dumps({"state_path": str(state)}), encoding="utf-8")
+            marker = base / "attempts.txt"
+            fake_sync = base / "fake_sync.py"
+            fake_sync.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text(Path({str(marker)!r}).read_text() + 'x' if Path({str(marker)!r}).exists() else 'x')\nraise SystemExit(1)\n", encoding="utf-8")
+            command = [sys.executable, str(Path(__file__).resolve().parents[1] / "scheduler.py"), "--config", str(config), "--state-dir", str(base / "hook-state"), "--sync-script", str(fake_sync), "--now", "2027-01-01T14:55:00Z"]
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+            command[-1] = "2027-01-01T15:55:00Z"
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "xx")
+
+    def test_failure_notification_write_error_is_suppressed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state = base / "state.json"
+            state.write_text(json.dumps({"last_successful_push_at": "2026-12-28T00:00:00Z"}), encoding="utf-8")
+            config = base / "config.json"
+            config.write_text(json.dumps({"state_path": str(state)}), encoding="utf-8")
+            hook_state = base / "hook-state"
+            (hook_state / "last_wake_date").mkdir(parents=True)
+            fake_sync = base / "fake_sync.py"
+            fake_sync.write_text("raise SystemExit(1)\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "scheduler.py"), "--config", str(config), "--state-dir", str(hook_state), "--sync-script", str(fake_sync), "--now", "2027-01-01T01:00:00Z"], check=True, text=True, stdout=subprocess.PIPE)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["decision"], "silent")
+            self.assertEqual(payload["reason"], "memory-sync-failure-notification-suppressed")
+
     def test_cli_dry_run_does_not_record_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

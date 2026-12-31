@@ -168,6 +168,104 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(result["code"], 0)
             self.assertEqual(json.loads(output.getvalue())["decision"], "wake")
 
+    def run_main_capture(self, base, side_effect=None):
+        config = base / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        output = StringIO()
+        patcher = patch.object(scheduler, "read_last_success", side_effect=side_effect) if side_effect else patch.object(scheduler, "read_last_success", return_value=None)
+        with patcher, redirect_stdout(output):
+            code = scheduler.main(["--config", str(config), "--state-dir", str(base / "hook-state"), "--log-file", str(base / "scheduler.log"), "--now", "2027-01-01T01:00:00Z"])
+        return code, json.loads(output.getvalue())
+
+    def test_unexpected_error_before_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, payload = self.run_main_capture(Path(tmp), RuntimeError("before lock"))
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["decision"], "wake")
+            self.assertEqual(payload["reason"], "scheduler-unexpected-error")
+            self.assertIn("RuntimeError: before lock", payload["error"])
+
+    def test_unexpected_error_after_lock_and_next_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            calls = {"count": 0}
+            def flaky(_path):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    return None
+                raise ValueError("after lock")
+            code, payload = self.run_main_capture(base, flaky)
+            self.assertEqual((code, payload["decision"], payload["reason"]), (0, "wake", "scheduler-unexpected-error"))
+            fake_sync = base / "fake_sync.py"
+            fake_sync.write_text("raise SystemExit(0)\n", encoding="utf-8")
+            config = base / "config.json"
+            output = StringIO()
+            with patch.object(scheduler, "read_last_success", return_value=None), redirect_stdout(output):
+                code = scheduler.main(["--config", str(config), "--state-dir", str(base / "hook-state"), "--sync-script", str(fake_sync), "--now", "2027-01-01T02:00:00Z"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output.getvalue())["reason"], "memory-sync-success")
+
+    def test_unexpected_error_notified_once_per_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _, first = self.run_main_capture(base, RuntimeError("boom"))
+            _, second = self.run_main_capture(base, RuntimeError("boom"))
+            self.assertEqual(first["decision"], "wake")
+            self.assertEqual(second["decision"], "silent")
+
+    def test_unexpected_error_notification_write_failure_is_suppressed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "hook-state" / "last_wake_date").mkdir(parents=True)
+            _, payload = self.run_main_capture(base, RuntimeError("boom"))
+            self.assertEqual(payload["decision"], "silent")
+            self.assertEqual(payload["reason"], "scheduler-error-notification-suppressed")
+
+    def test_corrupt_wake_file_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "hook-state").mkdir()
+            (base / "hook-state" / "last_wake_date").write_bytes(b"\xff\xfe")
+            _, payload = self.run_main_capture(base, RuntimeError("boom"))
+            self.assertEqual(payload["decision"], "silent")
+
+    def test_dry_run_unexpected_error_does_not_create_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = base / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            output = StringIO()
+            with patch.object(scheduler, "read_last_success", side_effect=RuntimeError("boom")), redirect_stdout(output):
+                code = scheduler.main(["--config", str(config), "--state-dir", str(base / "hook-state"), "--now", "2027-01-01T01:00:00Z", "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output.getvalue())["reason"], "scheduler-unexpected-error")
+            self.assertFalse((base / "hook-state").exists())
+
+    def test_unexpected_error_waits_for_lock_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            hook_state = base / "hook-state"
+            hook_state.mkdir()
+            holder = subprocess.Popen([sys.executable, "-c", "import fcntl,sys,time; f=open(sys.argv[1], 'a+'); fcntl.flock(f, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(0.5)", str(hook_state / "scheduler.lock")], text=True, stdout=subprocess.PIPE)
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "locked")
+                result = {}
+                def run():
+                    result["value"] = self.run_main_capture(base, RuntimeError("before lock"))
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                thread.join(timeout=0.2)
+                self.assertTrue(thread.is_alive(), "notification should wait for lock release")
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive(), "notification deadlocked")
+                code, payload = result["value"]
+                self.assertEqual(code, 0)
+                self.assertEqual(payload["decision"], "wake")
+                self.assertEqual(payload["reason"], "scheduler-unexpected-error")
+            finally:
+                holder.wait(timeout=5)
+                holder.stdout.close()
+
     def test_cli_dry_run_does_not_record_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

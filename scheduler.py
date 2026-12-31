@@ -13,6 +13,7 @@ import os
 import tempfile
 import json
 import subprocess
+import traceback
 import sys
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -138,13 +139,16 @@ def read_epoch(path: Path) -> datetime | None:
         raise SchedulerError(f"再試行記録ファイルが破損しています: {exc}") from exc
 
 
-def error_decision_locked(now: datetime, wake_file: Path, error: Exception) -> dict[str, str]:
-    today = now.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
+def error_decision_locked(now: datetime, wake_file: Path, error: Exception, reason: str = "scheduler-error") -> dict[str, str]:
+    try:
+        today = now.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
+    except Exception:
+        return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
     try:
         last_wake_date = wake_file.read_text(encoding="utf-8").strip() or None
     except FileNotFoundError:
         last_wake_date = None
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
     if last_wake_date == today:
         return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
@@ -152,18 +156,39 @@ def error_decision_locked(now: datetime, wake_file: Path, error: Exception) -> d
         atomic_write_text(wake_file, today + "\n")
     except OSError:
         return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
-    return {"decision": "wake", "reason": "scheduler-error", "error": str(error)}
+    return {"decision": "wake", "reason": reason, "error": str(error)}
 
 
-def error_decision(now: datetime, state_dir: Path, wake_file: Path, error: Exception) -> dict[str, str]:
+def error_decision(now: datetime, state_dir: Path, wake_file: Path, error: Exception, reason: str = "scheduler-error") -> dict[str, str]:
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         lock_path = state_dir / "scheduler.lock"
         with lock_path.open("a+", encoding="utf-8") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            return error_decision_locked(now, wake_file, error)
+            return error_decision_locked(now, wake_file, error, reason)
     except OSError:
         return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
+
+
+def dry_run_error_decision(error: Exception, reason: str) -> dict[str, str]:
+    return {"decision": "wake", "reason": reason, "error": str(error), "dry_run": "true"}
+
+
+def unexpected_error(exc: Exception) -> RuntimeError:
+    return RuntimeError(f"{type(exc).__name__}: {exc}")
+
+
+def log_traceback(log_file: Path | None) -> None:
+    try:
+        text = f"[{datetime.now(timezone.utc).isoformat()} pid={os.getpid()}] scheduler unexpected error\n" + traceback.format_exc()
+        if log_file is not None:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            with log_file.open("a", encoding="utf-8") as log:
+                log.write(text)
+        else:
+            sys.stderr.write(text)
+    except Exception:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -186,66 +211,90 @@ def main(argv: list[str] | None = None) -> int:
         last_success = read_last_success(args.config)
         decision = decide(now, last_success, read_epoch(attempt_file))
     except SchedulerError as exc:
-        print(json.dumps(error_decision(now, args.state_dir, wake_file, exc), ensure_ascii=False))
+        payload = dry_run_error_decision(exc, "scheduler-error") if args.dry_run else error_decision(now, args.state_dir, wake_file, exc)
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        if not args.dry_run:
+            log_traceback(args.log_file)
+        payload = dry_run_error_decision(unexpected_error(exc), "scheduler-unexpected-error") if args.dry_run else error_decision(now, args.state_dir, wake_file, unexpected_error(exc), "scheduler-unexpected-error")
+        print(json.dumps(payload, ensure_ascii=False))
         return 0
     if decision.action != "run" or args.dry_run:
         print(json.dumps({"decision": decision.action, "reason": decision.reason}, ensure_ascii=False))
         return 0
 
-    args.state_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = args.state_dir / "scheduler.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock:
+    try:
+        args.state_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = args.state_dir / "scheduler.lock"
+        lock = lock_path.open("a+", encoding="utf-8")
+    except Exception as exc:
+        log_traceback(args.log_file)
+        print(json.dumps(error_decision(now, args.state_dir, wake_file, unexpected_error(exc), "scheduler-unexpected-error"), ensure_ascii=False))
+        return 0
+    with lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print(json.dumps({"decision": "silent", "reason": "already-running"}, ensure_ascii=False))
             return 0
-        # ロック取得後に再判定し、多重起動時の競合を防ぐ。
+        except Exception as exc:
+            log_traceback(args.log_file)
+            print(json.dumps(error_decision(now, args.state_dir, wake_file, unexpected_error(exc), "scheduler-unexpected-error"), ensure_ascii=False))
+            return 0
         try:
-            last_success = read_last_success(args.config)
-            decision = decide(now, last_success, read_epoch(attempt_file))
+            return run_locked(args, now, attempt_file, wake_file)
         except SchedulerError as exc:
             print(json.dumps(error_decision_locked(now, wake_file, exc), ensure_ascii=False))
             return 0
-        if decision.action != "run":
-            print(json.dumps({"decision": decision.action, "reason": decision.reason}, ensure_ascii=False))
+        except Exception as exc:
+            log_traceback(args.log_file)
+            print(json.dumps(error_decision_locked(now, wake_file, unexpected_error(exc), "scheduler-unexpected-error"), ensure_ascii=False))
             return 0
-        atomic_write_text(attempt_file, f"{int(now.timestamp())}\n")
-        command = [sys.executable, str(args.sync_script), "--config", str(args.config)]
-        try:
-            if args.log_file is not None:
-                args.log_file.parent.mkdir(parents=True, exist_ok=True)
-                with args.log_file.open("a", encoding="utf-8") as log:
-                    result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False, timeout=600)
-            else:
-                result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=600)
-            returncode = result.returncode
-        except subprocess.TimeoutExpired:
-            returncode = 124
-        if returncode == 0:
-            print(json.dumps({"decision": "silent", "reason": "memory-sync-success"}, ensure_ascii=False))
-            return 0
-        try:
-            last_wake_date = wake_file.read_text(encoding="utf-8").strip() or None
-        except OSError:
-            last_wake_date = None
-        decision = failure_decision(now, last_success, last_wake_date)
-        payload = {"decision": decision.action, "reason": decision.reason, "last_successful_push_at": last_success.isoformat().replace("+00:00", "Z") if last_success else None}
-        if decision.action == "wake":
-            today = now.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
-            try:
-                atomic_write_text(wake_file, today + "\n")
-            except OSError as exc:
-                payload = {"decision": "silent", "reason": "memory-sync-failure-notification-suppressed", "error": f"通知記録を保存できません: {exc}", "last_successful_push_at": payload["last_successful_push_at"]}
-                if args.log_file is not None:
-                    try:
-                        with args.log_file.open("a", encoding="utf-8") as log:
-                            log.write(payload["error"] + "\n")
-                    except OSError:
-                        pass
-        print(json.dumps(payload, ensure_ascii=False))
-        return 0
 
+
+def run_locked(args, now, attempt_file, wake_file) -> int:
+    # ロック取得後に再判定し、多重起動時の競合を防ぐ。
+    last_success = read_last_success(args.config)
+    decision = decide(now, last_success, read_epoch(attempt_file))
+    if decision.action != "run":
+        print(json.dumps({"decision": decision.action, "reason": decision.reason}, ensure_ascii=False))
+        return 0
+    atomic_write_text(attempt_file, f"{int(now.timestamp())}\n")
+    command = [sys.executable, str(args.sync_script), "--config", str(args.config)]
+    try:
+        if args.log_file is not None:
+            args.log_file.parent.mkdir(parents=True, exist_ok=True)
+            with args.log_file.open("a", encoding="utf-8") as log:
+                result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False, timeout=600)
+        else:
+            result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=600)
+        returncode = result.returncode
+    except subprocess.TimeoutExpired:
+        returncode = 124
+    if returncode == 0:
+        print(json.dumps({"decision": "silent", "reason": "memory-sync-success"}, ensure_ascii=False))
+        return 0
+    try:
+        last_wake_date = wake_file.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        last_wake_date = None
+    decision = failure_decision(now, last_success, last_wake_date)
+    payload = {"decision": decision.action, "reason": decision.reason, "last_successful_push_at": last_success.isoformat().replace("+00:00", "Z") if last_success else None}
+    if decision.action == "wake":
+        today = now.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
+        try:
+            atomic_write_text(wake_file, today + "\n")
+        except OSError as exc:
+            payload = {"decision": "silent", "reason": "memory-sync-failure-notification-suppressed", "error": f"通知記録を保存できません: {exc}", "last_successful_push_at": payload["last_successful_push_at"]}
+            if args.log_file is not None:
+                try:
+                    with args.log_file.open("a", encoding="utf-8") as log:
+                        log.write(payload["error"] + "\n")
+                except OSError:
+                    pass
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())

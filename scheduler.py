@@ -60,7 +60,11 @@ def decide(
         if local_success.date() == local_now.date() and local_success.timetz().replace(tzinfo=None) >= daily_time:
             due_by_clock = False
     due_by_staleness = last_success is None or now_utc - last_success >= stale_after
-    if not (due_by_clock or due_by_staleness):
+    retry_pending = last_attempt is not None and (last_success is None or last_attempt > last_success)
+    due_by_retry = retry_pending and now_utc - last_attempt >= retry_after
+    if not (due_by_clock or due_by_staleness or due_by_retry):
+        if retry_pending:
+            return Decision("silent", "attempted-recently")
         return Decision("silent", "not-due")
     if last_attempt is not None and now_utc - last_attempt < retry_after:
         return Decision("silent", "attempted-recently")
@@ -86,6 +90,8 @@ def failure_decision(
 def read_last_success(config_path: Path) -> datetime | None:
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or not isinstance(config.get("state_path"), str):
+            raise SchedulerError("設定ファイルの形式が不正です")
         state_path = Path(config["state_path"]).expanduser()
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise SchedulerError(f"設定ファイルを読めません: {exc}") from exc
@@ -95,7 +101,11 @@ def read_last_success(config_path: Path) -> datetime | None:
         state = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise SchedulerError(f"状態ファイルを読めません: {exc}") from exc
+    if not isinstance(state, dict):
+        raise SchedulerError("状態ファイルの形式が不正です")
     value = state.get("last_successful_push_at")
+    if value is not None and not isinstance(value, str):
+        raise SchedulerError("last_successful_push_at の形式が不正です")
     parsed = parse_datetime(value)
     if value and parsed is None:
         raise SchedulerError("last_successful_push_at の形式が不正です")
@@ -120,10 +130,29 @@ def atomic_write_text(path: Path, text: str) -> None:
 
 
 def read_epoch(path: Path) -> datetime | None:
+    if not path.exists():
+        return None
     try:
         return datetime.fromtimestamp(int(path.read_text(encoding="utf-8").strip()), timezone.utc)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError, OverflowError) as exc:
+        raise SchedulerError(f"再試行記録ファイルが破損しています: {exc}") from exc
+
+
+def error_decision(now: datetime, wake_file: Path, error: Exception) -> dict[str, str]:
+    today = now.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
+    try:
+        last_wake_date = wake_file.read_text(encoding="utf-8").strip() or None
+    except FileNotFoundError:
+        last_wake_date = None
+    except OSError:
+        return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
+    if last_wake_date == today:
+        return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
+    try:
+        atomic_write_text(wake_file, today + "\n")
+    except OSError:
+        return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
+    return {"decision": "wake", "reason": "scheduler-error", "error": str(error)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -143,11 +172,15 @@ def main(argv: list[str] | None = None) -> int:
     attempt_file = args.state_dir / "last_attempt_epoch"
     wake_file = args.state_dir / "last_wake_date"
     try:
-        last_success = read_last_success(args.config)
+        try:
+            last_success = read_last_success(args.config)
+            decision = decide(now, last_success, read_epoch(attempt_file))
+        except SchedulerError as exc:
+            print(json.dumps(error_decision(now, wake_file, exc), ensure_ascii=False))
+            return 0
     except SchedulerError as exc:
-        print(json.dumps({"decision": "wake", "reason": "scheduler-error", "error": str(exc)}, ensure_ascii=False))
+        print(json.dumps(error_decision(now, wake_file, exc), ensure_ascii=False))
         return 0
-    decision = decide(now, last_success, read_epoch(attempt_file))
     if decision.action != "run" or args.dry_run:
         print(json.dumps({"decision": decision.action, "reason": decision.reason}, ensure_ascii=False))
         return 0
@@ -161,8 +194,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"decision": "silent", "reason": "already-running"}, ensure_ascii=False))
             return 0
         # ロック取得後に再判定し、多重起動時の競合を防ぐ。
-        last_success = read_last_success(args.config)
-        decision = decide(now, last_success, read_epoch(attempt_file))
+        try:
+            last_success = read_last_success(args.config)
+            decision = decide(now, last_success, read_epoch(attempt_file))
+        except SchedulerError as exc:
+            print(json.dumps(error_decision(now, wake_file, exc), ensure_ascii=False))
+            return 0
         if decision.action != "run":
             print(json.dumps({"decision": decision.action, "reason": decision.reason}, ensure_ascii=False))
             return 0

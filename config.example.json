@@ -1,0 +1,29 @@
+{
+  "source_root": "/path/to/source",
+  "worktree": "/path/to/worktree",
+  "remote_url": "ssh://user@example.invalid/path/to/repository",
+  "branch": "main",
+  "include_files": [
+    "MEMORY.md",
+    "AGENTS.md",
+    "SOUL.md",
+    "IDENTITY.md",
+    "USER.md",
+    "TOOLS.md"
+  ],
+  "include_globs": [
+    "memory/*.md",
+    "memory/topics/*.md",
+    "memory/people/*.md",
+    "memory/groups/*.md",
+    "memory/travel/*.md"
+  ],
+  "avatar_manifest_source": "avatar/manifest.json",
+  "avatar_manifest_target": "avatar/manifest.json",
+  "ssh_key": "/path/to/write-key",
+  "known_hosts": "/path/to/known_hosts",
+  "proxy_command": "/path/to/tailscale_connect.py %h %p",
+  "git_name": "てんこ",
+  "git_email": "tenko@muse.local",
+  "commit_message": "記憶スナップショット {date}"
+}

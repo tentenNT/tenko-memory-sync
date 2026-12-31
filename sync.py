@@ -347,7 +347,20 @@ def _shell_quote(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
+def validate_worktree_root(config: Config) -> None:
+    if config.worktree.is_symlink():
+        raise SyncError("作業ツリー自体がシンボリックリンクです")
+    if config.worktree.exists() and not config.worktree.is_dir():
+        raise SyncError("作業ツリーがディレクトリではありません")
+    git_dir = config.worktree / ".git"
+    if git_dir.is_symlink():
+        raise SyncError(".git がシンボリックリンクです")
+    if git_dir.exists() and not git_dir.is_dir():
+        raise SyncError(".git がディレクトリではありません")
+
+
 def ensure_worktree(config: Config) -> None:
+    validate_worktree_root(config)
     config.worktree.mkdir(parents=True, exist_ok=True)
     if not (config.worktree / ".git").exists():
         subprocess.run(
@@ -387,6 +400,7 @@ def sync(config: Config, *, dry_run: bool = False) -> dict[str, object]:
             "removed_paths": removed_paths,
         }
 
+    validate_worktree_root(config)
     ensure_worktree(config)
     for relative in managed_paths + removed_paths:
         validate_target_path(config, relative)

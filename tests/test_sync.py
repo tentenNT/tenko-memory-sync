@@ -153,6 +153,30 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(state["last_successful_push_at"], first_success)
         self.assertIn("MEMORY.md", state["managed_paths"])
 
+    def test_worktree_root_symlink_is_rejected_before_git(self):
+        outside = self.base / "outside-repo"
+        outside.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(outside)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(outside), "config", "user.name", "before"], check=True)
+        self.worktree.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(memory_sync.SyncError):
+            memory_sync.sync(self.config())
+        name = subprocess.run(["git", "-C", str(outside), "config", "user.name"], check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+        self.assertEqual(name, "before")
+        self.assertFalse((outside / "MEMORY.md").exists())
+
+    def test_git_entry_symlink_or_file_is_rejected(self):
+        self.worktree.mkdir()
+        outside = self.base / "outside-git"
+        outside.mkdir()
+        (self.worktree / ".git").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(memory_sync.SyncError):
+            memory_sync.sync(self.config())
+        (self.worktree / ".git").unlink()
+        (self.worktree / ".git").write_text("gitdir: elsewhere\\n", encoding="utf-8")
+        with self.assertRaises(memory_sync.SyncError):
+            memory_sync.sync(self.config())
+
 
 if __name__ == "__main__":
     unittest.main()

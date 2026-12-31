@@ -241,6 +241,31 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(json.loads(output.getvalue())["reason"], "scheduler-unexpected-error")
             self.assertFalse((base / "hook-state").exists())
 
+    def test_unexpected_error_waits_for_lock_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            hook_state = base / "hook-state"
+            hook_state.mkdir()
+            holder = subprocess.Popen([sys.executable, "-c", "import fcntl,sys,time; f=open(sys.argv[1], 'a+'); fcntl.flock(f, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(0.5)", str(hook_state / "scheduler.lock")], text=True, stdout=subprocess.PIPE)
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "locked")
+                result = {}
+                def run():
+                    result["value"] = self.run_main_capture(base, RuntimeError("before lock"))
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                thread.join(timeout=0.2)
+                self.assertTrue(thread.is_alive(), "notification should wait for lock release")
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive(), "notification deadlocked")
+                code, payload = result["value"]
+                self.assertEqual(code, 0)
+                self.assertEqual(payload["decision"], "wake")
+                self.assertEqual(payload["reason"], "scheduler-unexpected-error")
+            finally:
+                holder.wait(timeout=5)
+                holder.stdout.close()
+
     def test_cli_dry_run_does_not_record_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

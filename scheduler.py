@@ -164,7 +164,7 @@ def error_decision(now: datetime, state_dir: Path, wake_file: Path, error: Excep
         state_dir.mkdir(parents=True, exist_ok=True)
         lock_path = state_dir / "scheduler.lock"
         with lock_path.open("a+", encoding="utf-8") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             return error_decision_locked(now, wake_file, error, reason)
     except OSError:
         return {"decision": "silent", "reason": "scheduler-error-notification-suppressed", "error": str(error)}
